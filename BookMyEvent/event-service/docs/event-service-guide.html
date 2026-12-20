@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>BookMyEvent - Event Service (Beginner Guide)</title>
+<style>
+  body { font-family: Segoe UI, Arial, sans-serif; max-width: 1100px; margin: auto; padding: 20px; background: #f6f8fb; color: #222; line-height: 1.6; }
+  h1 { background: #16a34a; color: #fff; padding: 18px; border-radius: 10px; }
+  h2 { border-left: 6px solid #16a34a; padding-left: 10px; margin-top: 40px; }
+  .card { background: #fff; border-radius: 10px; padding: 16px 20px; box-shadow: 0 2px 6px rgba(0,0,0,.08); margin: 14px 0; }
+  .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 14px 0; }
+  .box { padding: 12px 14px; border-radius: 8px; border: 2px solid; background: #fff; min-width: 120px; text-align: center; font-weight: 600; }
+  .box small { display: block; font-weight: 400; color: #555; }
+  .client { border-color: #9333ea; background: #faf5ff; }
+  .ctrl { border-color: #2563eb; background: #eff6ff; }
+  .svc { border-color: #16a34a; background: #f0fdf4; }
+  .repo { border-color: #ea580c; background: #fff7ed; }
+  .db { border-color: #475569; background: #f1f5f9; }
+  .redis { border-color: #dc2626; background: #fef2f2; }
+  .kafka { border-color: #111827; background: #e5e7eb; }
+  .arrow { font-size: 22px; color: #64748b; }
+  table { border-collapse: collapse; width: 100%; background: #fff; }
+  th, td { border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #dcfce7; }
+  code { background: #eef2ff; padding: 1px 5px; border-radius: 4px; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow-x: auto; }
+  .tip { background: #fefce8; border-left: 5px solid #eab308; padding: 10px 14px; border-radius: 6px; }
+  .nav a { margin-right: 12px; }
+</style>
+</head>
+<body>
+
+<h1>? Event Service - "What's showing, and which seats are free?"</h1>
+<div class="nav">Other guides:
+  <a href="../../user-service/docs/user-service-guide.html">User Service</a>
+  <a href="../../booking-service/docs/booking-service-guide.html">Booking Service</a>
+  <a href="../../payment-service/docs/payment-service-guide.html">Payment Service</a>
+</div>
+
+<h2>1. What is this service in simple words?</h2>
+<div class="card">
+  This is the <b>cinema's catalogue and seat chart</b>. It owns:
+  <ul>
+    <li><b>Events</b>: e.g. "Dune 3", a concert, a play (title, category, city, venue).</li>
+    <li><b>Shows</b>: one event has many shows (Fri 6pm, Fri 9pm...) with prices for SILVER / GOLD / PLATINUM seats.</li>
+    <li><b>Seats</b>: each show has its own seats, and each seat is <code>AVAILABLE</code>, <code>HELD</code> or <code>BOOKED</code>.</li>
+  </ul>
+  Its hardest job is the <b>"2 users click the same seat at the same moment"</b> problem. Only one of them can get it.
+</div>
+
+<h2>2. Big picture: who talks to whom</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box client">User (browser)<small>with JWT</small></div><span class="arrow">? REST ?</span>
+    <div class="box svc">Event Service<small>port 8082</small></div><span class="arrow">?</span>
+    <div class="box db">DB<small>events, shows, seats</small></div>
+  </div>
+  <div class="flow">
+    <div class="box ctrl">Booking Service</div><span class="arrow">? REST: POST /holds/checkout ?</span>
+    <div class="box svc">Event Service</div>
+  </div>
+  <div class="flow">
+    <div class="box svc">Event Service</div><span class="arrow">?</span>
+    <div class="box redis">Redis<small>cache, locks, rate limit</small></div>
+  </div>
+  <div class="flow">
+    <div class="box ctrl">Booking Service</div><span class="arrow">?</span>
+    <div class="box kafka">Kafka topic<small>booking.finalized</small></div><span class="arrow">?</span>
+    <div class="box svc">Event Service<small>BookingFinalizedListener</small></div>
+  </div>
+  <p><b>Incoming:</b> REST calls from users and from booking-service, plus Kafka messages from booking-service.<br>
+  <b>Outgoing:</b> none to other services. It only talks to its DB and Redis.</p>
+</div>
+
+<h2>3. What is inside? (folders &amp; classes)</h2>
+<table>
+  <tr><th>Folder / Class</th><th>What it does</th></tr>
+  <tr><td><code>controller/EventController</code></td><td>CRUD + search for events: <code>/api/v1/events</code></td></tr>
+  <tr><td><code>controller/ShowController</code></td><td>Shows, seat map, hold / release / checkout seats</td></tr>
+  <tr><td><code>service/EventService</code></td><td>Event business logic, cached in Redis</td></tr>
+  <tr><td><code>service/ShowService</code></td><td>Creates a show and generates its seats, returns the seat map</td></tr>
+  <tr><td><code>service/SeatHoldCoordinator</code></td><td>The "manager" for a hold: rate limit ? Redis lock ? DB transaction ? unlock</td></tr>
+  <tr><td><code>service/SeatHoldService</code></td><td>The DB part: hold, release, checkout, confirmBooking (all <code>@Transactional</code>)</td></tr>
+  <tr><td><code>service/HoldExpiryJob</code></td><td>Background job every 60s: expired HELD seats ? AVAILABLE</td></tr>
+  <tr><td><code>redis/SeatLockService</code></td><td>Distributed lock per seat in Redis</td></tr>
+  <tr><td><code>redis/RateLimiter</code></td><td>Max 20 hold requests per user per minute</td></tr>
+  <tr><td><code>kafka/BookingFinalizedListener</code></td><td>Listens to <code>booking.finalized</code> ? marks seats BOOKED or releases them</td></tr>
+  <tr><td><code>config/RedisConfig</code></td><td>Turns on caching, sets TTLs, keeps the app working if Redis is down</td></tr>
+  <tr><td><code>config/SecurityConfig, security/*</code></td><td>JWT check (same secret as user-service). GET endpoints are public.</td></tr>
+  <tr><td><code>entity/Event, Show, Seat, Venue</code> + enums</td><td>Database tables. <code>Venue</code> is embedded inside Event. <code>Seat</code> has <code>@Version</code> for optimistic locking.</td></tr>
+  <tr><td><code>repository/*</code></td><td>DB queries, e.g. <code>findByVenue_CityIgnoreCase</code> (search by city)</td></tr>
+  <tr><td><code>dto/*</code></td><td>JSON request/response shapes, including <code>PageResponse</code> for paging</td></tr>
+  <tr><td><code>exception/*</code></td><td>404, 409 (seat taken), 429 (too many requests)...</td></tr>
+</table>
+
+<h2>4. APIs</h2>
+<table>
+  <tr><th>Method &amp; URL</th><th>Who calls it</th><th>Purpose</th></tr>
+  <tr><td><code>POST /api/v1/events</code></td><td>Admin (JWT)</td><td>Create event</td></tr>
+  <tr><td><code>GET /api/v1/events?city=Pune&amp;category=MOVIE&amp;page=0</code></td><td>Anyone</td><td>Search with paging</td></tr>
+  <tr><td><code>GET/PUT/DELETE /api/v1/events/{id}</code></td><td>Anyone / Admin</td><td>Read (cached), update, delete</td></tr>
+  <tr><td><code>POST /api/v1/events/{eventId}/shows</code></td><td>Admin</td><td>Create show + its seats</td></tr>
+  <tr><td><code>GET /api/v1/events/{eventId}/shows</code></td><td>Anyone</td><td>List shows</td></tr>
+  <tr><td><code>GET /api/v1/shows/{showId}/seats</code></td><td>Anyone</td><td>Seat map</td></tr>
+  <tr><td><code>POST /api/v1/shows/{showId}/holds</code></td><td>User (JWT)</td><td>Hold seats for 5 min</td></tr>
+  <tr><td><code>DELETE /api/v1/shows/{showId}/holds</code></td><td>User</td><td>Release my held seats</td></tr>
+  <tr><td><code>POST /api/v1/shows/{showId}/holds/checkout</code></td><td><b>Booking Service</b></td><td>"Are these seats really held by this user? What's the real price?" Also extends the hold to 10 min.</td></tr>
+</table>
+
+<h2>5. Seat life cycle</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box svc">AVAILABLE</div><span class="arrow">? user holds ?</span>
+    <div class="box redis">HELD<small>5 min timer</small></div><span class="arrow">? payment OK ?</span>
+    <div class="box ctrl">BOOKED<small>final</small></div>
+  </div>
+  <div class="flow">
+    <div class="box redis">HELD</div><span class="arrow">? timer expires / payment fails / user cancels ?</span>
+    <div class="box svc">AVAILABLE</div>
+  </div>
+</div>
+
+<h2>6. Code flow: Hold seats (the most important flow)</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box client">POST /shows/5/holds<small>{"seatNumbers":["A1","A2"]}</small></div><span class="arrow">?</span>
+    <div class="box ctrl">ShowController.hold<small>userId from JWT</small></div><span class="arrow">?</span>
+    <div class="box svc">SeatHoldCoordinator.hold</div>
+  </div>
+  <div class="flow">
+    <div class="box redis">? RateLimiter<small>&gt;20/min ? 429</small></div><span class="arrow">?</span>
+    <div class="box redis">? SeatLockService.lockAll<small>Redis SET NX, else ? 409</small></div><span class="arrow">?</span>
+    <div class="box svc">? SeatHoldService.hold<small>DB transaction, @Version</small></div><span class="arrow">?</span>
+    <div class="box redis">? release lock<small>in finally</small></div><span class="arrow">?</span>
+    <div class="box client">201 + total price + expiresAt</div>
+  </div>
+  <p class="tip">? <b>Two layers of protection:</b> Redis rejects the loser in about 1 ms (fast). The DB's <code>@Version</code> optimistic lock is the
+  final safety net that still prevents a double booking even if Redis is down.</p>
+</div>
+
+<h2>7. ? Why Redis? What exactly is it used for?</h2>
+<div class="card">
+  Redis is an <b>in-memory key-value store</b>. It is very fast (under 1 ms) and <b>shared by all running copies</b> of the service.
+  <table>
+    <tr><th>Use</th><th>How</th><th>Problem it solves</th><th>Why Redis and not something else?</th></tr>
+    <tr><td><b>1. Distributed lock</b></td>
+        <td><code>SET seatlock:5:A1 &lt;uuid&gt; NX PX 10000</code></td>
+        <td>Two users click seat A1 at the same moment. Only one can win.</td>
+        <td>Java <code>synchronized</code> only works inside <b>one</b> JVM. With 3 instances behind a load balancer, each has its own lock, so it is useless. Redis is shared by all instances.
+            <code>NX</code> = "only if not exists" (atomic). <code>PX</code> = auto-expiry, so a crashed instance can't block the seat forever.
+            Seats are locked in sorted order to avoid deadlocks, and a Lua script releases only <b>my own</b> lock.</td></tr>
+    <tr><td><b>2. Rate limiting</b></td>
+        <td><code>INCR rl:hold:{userId}:{minute}</code> + <code>EXPIRE</code></td>
+        <td>A bot holding all seats repeatedly (abuse / scalping).</td>
+        <td>The counter must be shared across instances and atomic. <code>INCR</code> does exactly that. If Redis is down the request is allowed (<b>fail-open</b>).</td></tr>
+    <tr><td><b>3. Cache</b></td>
+        <td><code>@Cacheable("events")</code>, TTL 10 min</td>
+        <td>Event details are read thousands of times but rarely change, so every read hitting the DB is wasteful.</td>
+        <td>Much faster than the DB. Because the cache is shared, all instances see the same data. If Redis fails, <code>CacheErrorHandler</code> just reads from the DB, so the site stays up.</td></tr>
+  </table>
+</div>
+
+<h2>8. ? Why Kafka here?</h2>
+<div class="card">
+  Event Service <b>consumes</b> the topic <code>booking.finalized</code> (sent by booking-service after payment):
+  <div class="flow">
+    <div class="box kafka">booking.finalized<small>{bookingId, showId, userId, seats, status}</small></div><span class="arrow">?</span>
+    <div class="box svc">BookingFinalizedListener</div><span class="arrow">?</span>
+    <div class="box ctrl">CONFIRMED ? seats BOOKED</div>
+    <div class="box redis">FAILED ? seats released<small>(compensation)</small></div>
+  </div>
+  <b>Why Kafka and not a REST call?</b> If event-service is down when the payment finishes, a REST call would fail and the update would be lost.
+  With Kafka the message <b>waits in the topic</b> until event-service comes back. Booking-service doesn't even need to know event-service exists (loose coupling).
+  The handler is <b>idempotent</b>: if the same message arrives twice, already-BOOKED seats are simply skipped.
+</div>
+
+<h2>9. Background job</h2>
+<div class="card">
+  <code>HoldExpiryJob</code> runs every 60 seconds and runs one bulk <code>UPDATE</code> that sets every expired HELD seat back to AVAILABLE.
+  Reads already treat expired holds as free, so this job just keeps the DB tidy.
+</div>
+
+<h2>10. Interview one-liner</h2>
+<div class="card tip">
+  "Event Service owns events, shows and seat inventory. To stop double booking it uses defence in depth: a Redis distributed lock (SET NX PX) for fast rejection
+  and DB optimistic locking (@Version) as the source of truth. Redis also provides rate limiting and caching, and everything degrades gracefully if Redis is down.
+  Seat finalisation is driven by Kafka events from the booking saga, including a compensating release when payment fails."
+</div>
+
+</body>
+</html>

@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>BookMyEvent - User Service (Beginner Guide)</title>
+<style>
+  body { font-family: Segoe UI, Arial, sans-serif; max-width: 1100px; margin: auto; padding: 20px; background: #f6f8fb; color: #222; line-height: 1.6; }
+  h1 { background: #2563eb; color: #fff; padding: 18px; border-radius: 10px; }
+  h2 { border-left: 6px solid #2563eb; padding-left: 10px; margin-top: 40px; }
+  .card { background: #fff; border-radius: 10px; padding: 16px 20px; box-shadow: 0 2px 6px rgba(0,0,0,.08); margin: 14px 0; }
+  .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 14px 0; }
+  .box { padding: 12px 14px; border-radius: 8px; border: 2px solid; background: #fff; min-width: 120px; text-align: center; font-weight: 600; }
+  .box small { display: block; font-weight: 400; color: #555; }
+  .client { border-color: #9333ea; background: #faf5ff; }
+  .ctrl { border-color: #2563eb; background: #eff6ff; }
+  .svc { border-color: #16a34a; background: #f0fdf4; }
+  .repo { border-color: #ea580c; background: #fff7ed; }
+  .db { border-color: #475569; background: #f1f5f9; }
+  .sec { border-color: #dc2626; background: #fef2f2; }
+  .arrow { font-size: 22px; color: #64748b; }
+  table { border-collapse: collapse; width: 100%; background: #fff; }
+  th, td { border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #e0e7ff; }
+  code { background: #eef2ff; padding: 1px 5px; border-radius: 4px; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow-x: auto; }
+  .tip { background: #fefce8; border-left: 5px solid #eab308; padding: 10px 14px; border-radius: 6px; }
+  .nav a { margin-right: 12px; }
+</style>
+</head>
+<body>
+
+<h1>? User Service - "Who are you?"</h1>
+<div class="nav">Other guides:
+  <a href="../../event-service/docs/event-service-guide.html">Event Service</a>
+  <a href="../../booking-service/docs/booking-service-guide.html">Booking Service</a>
+  <a href="../../payment-service/docs/payment-service-guide.html">Payment Service</a>
+</div>
+
+<h2>1. What is this service in simple words?</h2>
+<div class="card">
+  Think of a cinema. Before you buy a ticket you show your <b>ID card</b>.
+  The <b>User Service</b> is the office that:
+  <ul>
+    <li><b>Registers</b> new users (name, email, password).</li>
+    <li><b>Logs users in</b> and gives them an "ID card", called a <b>JWT token</b>.</li>
+    <li>Lets you <b>fetch user details</b> by id.</li>
+  </ul>
+  Every other service (Event, Booking) trusts this ID card. They <b>never call User Service</b> to check it:
+  they verify the token's signature themselves using a shared secret key. That's why User Service has
+  <b>no outgoing connections</b> to other services.
+</div>
+
+<h2>2. Big picture: where it sits</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box client">Browser / Postman<small>the user</small></div>
+    <span class="arrow">?</span>
+    <div class="box ctrl">User Service<small>port 8080</small></div>
+    <span class="arrow">?</span>
+    <div class="box db">H2 / PostgreSQL<small>users table</small></div>
+  </div>
+  <div class="flow">
+    <div class="box ctrl">User Service</div>
+    <span class="arrow">? gives JWT ?</span>
+    <div class="box client">User</div>
+    <span class="arrow">? sends JWT ?</span>
+    <div class="box svc">Event Service / Booking Service<small>verify JWT locally</small></div>
+  </div>
+  <p class="tip">? <b>Uses Redis?</b> No. &nbsp; <b>Uses Kafka?</b> No. User data is simple CRUD (create, read, update, delete), so a plain database is enough.
+  Adding Redis or Kafka here would be extra complexity with no benefit.</p>
+</div>
+
+<h2>3. What is inside? (folders &amp; classes)</h2>
+<table>
+  <tr><th>Folder / Class</th><th>What it does (simple English)</th></tr>
+  <tr><td><code>UserServiceApplication</code></td><td>The <code>main()</code> method. Starts Spring Boot.</td></tr>
+  <tr><td><code>controller/UserController</code></td><td>The "reception desk". Receives HTTP requests for <code>/api/v1/users</code> (register, get user).</td></tr>
+  <tr><td><code>controller/AuthController</code></td><td>Receives <code>/api/v1/auth/login</code> requests.</td></tr>
+  <tr><td><code>service/UserService</code></td><td>Business logic: checks for duplicate email, hashes the password, saves the user.</td></tr>
+  <tr><td><code>service/AuthService</code></td><td>Login logic: finds the user, checks the password, creates the JWT.</td></tr>
+  <tr><td><code>repository/UserRepository</code></td><td>Talks to the database. Spring writes the SQL for us (<code>findByEmail</code>, <code>save</code>...).</td></tr>
+  <tr><td><code>entity/User</code></td><td>A Java class that maps to the <code>users</code> table (one object = one row).</td></tr>
+  <tr><td><code>dto/UserRequest, UserResponse, LoginRequest, LoginResponse</code></td><td>The shapes of the JSON going in and out. <b>The password is never sent back.</b></td></tr>
+  <tr><td><code>security/JwtService</code></td><td>Creates and reads JWT tokens (signed with a secret key).</td></tr>
+  <tr><td><code>security/JwtAuthFilter</code></td><td>Runs before every request: reads <code>Authorization: Bearer &lt;token&gt;</code> and, if the token is valid, marks the user as logged in.</td></tr>
+  <tr><td><code>config/SecurityConfig</code></td><td>Rules: which URLs are public, BCrypt password encoder, stateless sessions.</td></tr>
+  <tr><td><code>exception/*</code></td><td>Custom errors (<code>DuplicateEmailException</code>, <code>UserNotFoundException</code>, <code>InvalidCredentialsException</code>) plus <code>GlobalExceptionHandler</code>, which turns them into clean JSON errors (409, 404, 401).</td></tr>
+</table>
+
+<h2>4. The layers (how code is organised)</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box sec">JwtAuthFilter<small>security check</small></div><span class="arrow">?</span>
+    <div class="box ctrl">Controller<small>HTTP in/out</small></div><span class="arrow">?</span>
+    <div class="box svc">Service<small>business rules</small></div><span class="arrow">?</span>
+    <div class="box repo">Repository<small>DB access</small></div><span class="arrow">?</span>
+    <div class="box db">Database</div>
+  </div>
+  Each layer does <b>one job</b>. The Controller never writes SQL, and the Repository never knows about HTTP.
+  This is called <b>layered architecture / separation of concerns</b>.
+</div>
+
+<h2>5. APIs</h2>
+<table>
+  <tr><th>Method &amp; URL</th><th>Login needed?</th><th>What happens</th><th>Response</th></tr>
+  <tr><td><code>POST /api/v1/users</code></td><td>No (public)</td><td>Register a new user</td><td>201 Created + user (without password)</td></tr>
+  <tr><td><code>POST /api/v1/auth/login</code></td><td>No (public)</td><td>Check email + password, return JWT</td><td>200 + <code>{token, "Bearer", expiresIn}</code></td></tr>
+  <tr><td><code>GET /api/v1/users/{id}</code></td><td>Yes (JWT)</td><td>Get user details</td><td>200 or 404</td></tr>
+</table>
+
+<h2>6. Code flow: Register</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box client">POST /api/v1/users<small>{name,email,password}</small></div><span class="arrow">?</span>
+    <div class="box ctrl">UserController.register<small>@Valid checks the input</small></div><span class="arrow">?</span>
+    <div class="box svc">UserService.register</div><span class="arrow">?</span>
+    <div class="box repo">findByEmail<small>already exists? ? 409</small></div><span class="arrow">?</span>
+    <div class="box svc">BCrypt hash password</div><span class="arrow">?</span>
+    <div class="box repo">save(user)</div><span class="arrow">?</span>
+    <div class="box client">201 + UserResponse</div>
+  </div>
+  <p>The password is stored as a <b>BCrypt hash</b> like <code>$2a$10$...</code>. Hashing is one-way: even the developer cannot read the real password.</p>
+</div>
+
+<h2>7. Code flow: Login (getting the JWT)</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box client">POST /auth/login<small>{email,password}</small></div><span class="arrow">?</span>
+    <div class="box ctrl">AuthController</div><span class="arrow">?</span>
+    <div class="box svc">AuthService.login</div><span class="arrow">?</span>
+    <div class="box repo">findByEmail<small>not found ? 401</small></div><span class="arrow">?</span>
+    <div class="box svc">passwordEncoder.matches<small>wrong ? 401</small></div><span class="arrow">?</span>
+    <div class="box sec">JwtService.generateToken<small>userId + email, 15 min</small></div><span class="arrow">?</span>
+    <div class="box client">token</div>
+  </div>
+  <p class="tip">? A wrong email and a wrong password return the <b>same</b> error. That way an attacker can't find out which emails are registered.</p>
+</div>
+
+<h2>8. Code flow: Calling a protected API</h2>
+<div class="card">
+<pre>GET /api/v1/users/1
+Authorization: Bearer eyJhbGciOi...</pre>
+  <div class="flow">
+    <div class="box client">Request + token</div><span class="arrow">?</span>
+    <div class="box sec">JwtAuthFilter<small>signature ok? not expired?</small></div><span class="arrow">? yes ?</span>
+    <div class="box ctrl">UserController.getById</div><span class="arrow">?</span>
+    <div class="box svc">UserService</div><span class="arrow">?</span>
+    <div class="box db">DB</div>
+  </div>
+  If the token is missing or invalid, the request gets <b>401 Unauthorized</b> and never reaches the controller.
+</div>
+
+<h2>9. What is a JWT? (for beginners)</h2>
+<div class="card">
+  A JWT is a string with 3 parts: <code>header.payload.signature</code>.
+  <ul>
+    <li><b>Payload</b>: data such as <code>userId=1, email=a@b.com, expires=...</code> (readable by anyone, so never put secrets in it).</li>
+    <li><b>Signature</b>: created with the secret key <code>jwt.secret</code>. If someone changes the payload, the signature no longer matches and the token is rejected.</li>
+  </ul>
+  <b>Why JWT?</b> The server stores <b>no session</b> (stateless). Any service with the same secret can verify the token without
+  calling User Service, so the system scales easily and user-service is not a bottleneck.
+</div>
+
+<h2>10. Configuration</h2>
+<table>
+  <tr><th>Property</th><th>Meaning</th></tr>
+  <tr><td><code>spring.profiles.active=dev</code></td><td><code>dev</code> = in-memory H2 DB (no setup needed). <code>postgres</code> = real PostgreSQL.</td></tr>
+  <tr><td><code>jwt.secret</code></td><td>The signing key. <b>Must be the same in user, event and booking services.</b></td></tr>
+  <tr><td><code>jwt.expiration-ms=900000</code></td><td>Token lifetime is 15 minutes. If a token is stolen, it stops working soon.</td></tr>
+  <tr><td><code>spring.jpa.open-in-view=false</code></td><td>The DB connection is only held while needed, not for the whole web request.</td></tr>
+</table>
+
+<h2>11. Interview one-liner</h2>
+<div class="card tip">
+  "User Service handles registration and login. Passwords are stored as BCrypt hashes, and login returns a short-lived, stateless JWT.
+  Other services verify the JWT locally with a shared secret, so authentication needs no network call and every service scales horizontally."
+</div>
+
+</body>
+</html>

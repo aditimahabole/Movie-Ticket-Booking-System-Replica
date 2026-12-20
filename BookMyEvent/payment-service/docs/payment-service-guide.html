@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>BookMyEvent - Payment Service (Beginner Guide)</title>
+<style>
+  body { font-family: Segoe UI, Arial, sans-serif; max-width: 1100px; margin: auto; padding: 20px; background: #f6f8fb; color: #222; line-height: 1.6; }
+  h1 { background: #9333ea; color: #fff; padding: 18px; border-radius: 10px; }
+  h2 { border-left: 6px solid #9333ea; padding-left: 10px; margin-top: 40px; }
+  .card { background: #fff; border-radius: 10px; padding: 16px 20px; box-shadow: 0 2px 6px rgba(0,0,0,.08); margin: 14px 0; }
+  .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 14px 0; }
+  .box { padding: 12px 14px; border-radius: 8px; border: 2px solid; background: #fff; min-width: 120px; text-align: center; font-weight: 600; }
+  .box small { display: block; font-weight: 400; color: #555; }
+  .pay { border-color: #9333ea; background: #faf5ff; }
+  .repo { border-color: #ea580c; background: #fff7ed; }
+  .svc { border-color: #16a34a; background: #f0fdf4; }
+  .redis { border-color: #dc2626; background: #fef2f2; }
+  .kafka { border-color: #111827; background: #e5e7eb; }
+  .arrow { font-size: 22px; color: #64748b; }
+  table { border-collapse: collapse; width: 100%; background: #fff; }
+  th, td { border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #f3e8ff; }
+  code { background: #eef2ff; padding: 1px 5px; border-radius: 4px; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow-x: auto; }
+  .tip { background: #fefce8; border-left: 5px solid #eab308; padding: 10px 14px; border-radius: 6px; }
+  .warn { background: #fef2f2; border-left: 5px solid #dc2626; padding: 10px 14px; border-radius: 6px; }
+  .nav a { margin-right: 12px; }
+</style>
+</head>
+<body>
+
+<h1>? Payment Service - "Charge the card, exactly once"</h1>
+<div class="nav">Other guides:
+  <a href="../../user-service/docs/user-service-guide.html">User Service</a>
+  <a href="../../event-service/docs/event-service-guide.html">Event Service</a>
+  <a href="../../booking-service/docs/booking-service-guide.html">Booking Service</a>
+</div>
+
+<h2>1. What is this service in simple words?</h2>
+<div class="card">
+  A <b>pretend (mock) payment gateway</b>, like a fake Razorpay or Stripe.
+  <ul>
+    <li>It has <b>no REST API and no web server</b> (<code>spring.main.web-application-type=none</code>). You can't call it with Postman.</li>
+    <li>It only <b>listens to Kafka</b>: when a booking is created, it charges, then publishes the result.</li>
+    <li>Testing rule: an amount above <b>5000</b> is <b>declined</b>. This lets you test the failure path of the saga.</li>
+  </ul>
+</div>
+
+<h2>2. Big picture: who talks to whom</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box repo">Booking Service</div><span class="arrow">?</span>
+    <div class="box kafka">booking.created<small>{bookingId,userId,showId,amount}</small></div><span class="arrow">?</span>
+    <div class="box pay">Payment Service</div><span class="arrow">?</span>
+    <div class="box kafka">payment.result<small>{bookingId,status,paymentId,reason}</small></div><span class="arrow">?</span>
+    <div class="box repo">Booking Service</div>
+  </div>
+  <div class="flow">
+    <div class="box pay">Payment Service</div><span class="arrow">?</span>
+    <div class="box redis">Redis<small>payment:processed:{bookingId}</small></div>
+  </div>
+  <p>It never talks to user-service or event-service, and never talks to booking-service directly. <b>Only through Kafka.</b></p>
+</div>
+
+<h2>3. What is inside?</h2>
+<table>
+  <tr><th>Class</th><th>What it does</th></tr>
+  <tr><td><code>PaymentServiceApplication</code></td><td>Starts Spring Boot.</td></tr>
+  <tr><td><code>PaymentProcessor</code></td><td>Everything: the Kafka listener, the Redis duplicate check, the fake charge, and publishing the result.</td></tr>
+  <tr><td><code>BookingCreatedEvent</code> (record)</td><td>Incoming message shape.</td></tr>
+  <tr><td><code>PaymentResultEvent</code> (record)</td><td>Outgoing message shape. <code>status</code> = <code>SUCCESS</code> or <code>FAILED</code>.</td></tr>
+  <tr><td><code>application.properties</code></td><td>Kafka/Redis addresses, <code>payment.fail-above=5000</code>, producer <code>acks=all</code> + idempotence.</td></tr>
+</table>
+
+<h2>4. Code flow: <code>onBookingCreated()</code> step by step</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box kafka">message arrives<small>booking.created</small></div><span class="arrow">?</span>
+    <div class="box pay">? JSON ? BookingCreatedEvent</div><span class="arrow">?</span>
+    <div class="box redis">? GET payment:processed:{id}</div>
+  </div>
+  <div class="flow">
+    <div class="box redis">found?</div><span class="arrow">? YES ?</span>
+    <div class="box kafka">re-send the SAVED result<small>NO second charge</small></div>
+  </div>
+  <div class="flow">
+    <div class="box redis">found?</div><span class="arrow">? NO ?</span>
+    <div class="box pay">? charge()<small>&gt;5000 ? FAILED, else SUCCESS + pay_uuid</small></div><span class="arrow">?</span>
+    <div class="box redis">? save result in Redis<small>TTL 24h</small></div><span class="arrow">?</span>
+    <div class="box kafka">? publish payment.result<small>key = bookingId, wait for ack</small></div>
+  </div>
+  <p class="tip">? <b>Why save to Redis BEFORE publishing?</b> If the service crashes after charging but before publishing, Kafka redelivers the message.
+  Because the result is already saved, the retry just <b>re-sends</b> it instead of charging the customer a second time.</p>
+</div>
+
+<h2>5. ? Why Redis here?</h2>
+<div class="card">
+  <b>Purpose: idempotency, i.e. never charge the same booking twice.</b>
+  <ul>
+    <li>Kafka guarantees <b>at-least-once</b> delivery: after a crash, rebalance or retry, the <b>same message can come again</b>.</li>
+    <li>For most services a duplicate is harmless. For payments, a duplicate means <b>charging the customer twice</b>, the worst possible bug.</li>
+    <li>So we store <code>payment:processed:{bookingId} ? resultJson</code> in Redis for 24 hours, and a duplicate gets the stored answer.</li>
+  </ul>
+  <b>Why Redis and not a HashMap or the DB?</b>
+  <table>
+    <tr><th>Option</th><th>Problem</th></tr>
+    <tr><td>Java <code>HashMap</code></td><td>Lost on restart, and not shared between instances (instance 2 doesn't know what instance 1 processed).</td></tr>
+    <tr><td>Database table</td><td>Works well (and is the best choice in real production), but this mock service has no DB. Redis is lighter for a simple key lookup.</td></tr>
+    <tr><td><b>Redis ?</b></td><td>Shared by all instances, survives app restarts, under 1 ms lookups, and a <b>built-in TTL</b> cleans old keys automatically.</td></tr>
+  </table>
+</div>
+
+<h2>6. ? Why Kafka here?</h2>
+<div class="card">
+  <ul>
+    <li><b>Asynchronous</b>: real payments can take seconds, and the user's HTTP request shouldn't wait for them.</li>
+    <li><b>Durable</b>: if payment-service is down, bookings queue up in Kafka and are processed when it comes back. Nothing is lost.</li>
+    <li><b>Decoupled</b>: there are no URLs to configure. Payment-service only needs the topic names.</li>
+    <li><b>Reliable producer</b>: <code>acks=all</code> (all replicas must store the message) + <code>enable.idempotence=true</code> (no duplicates on producer retry) + <code>.get()</code> (wait for the confirmation, so failures are not silent).</li>
+    <li><b>Ordering</b>: key = <code>bookingId</code> ? all messages for one booking go to the same partition, in order.</li>
+    <li><b>Scaling</b>: start 3 instances with the same <code>groupId=payment-service</code> and Kafka splits the partitions between them.</li>
+  </ul>
+</div>
+
+<h2>7. Try it yourself</h2>
+<div class="card">
+  <ol>
+    <li>Start Kafka (<code>localhost:9092</code>) and Redis (<code>localhost:6379</code>).</li>
+    <li>Run all 4 services.</li>
+    <li>Book cheap seats (total ? 5000): the booking becomes <b>CONFIRMED</b> and the seats <b>BOOKED</b>.</li>
+    <li>Book expensive seats (&gt; 5000), or set <code>PAYMENT_FAIL_ABOVE=1</code>: the booking becomes <b>FAILED</b> and the seats are <b>released</b> (compensation).</li>
+    <li>In <code>redis-cli</code>: <code>KEYS payment:processed:*</code> shows the stored results.</li>
+  </ol>
+</div>
+
+<h2>8. Known limitations (good to mention in interviews)</h2>
+<div class="card warn">
+  <ul>
+    <li><b>Race window:</b> <code>GET</code> then later <code>SETNX</code> is not one atomic step. Two copies processed at the same instant could both charge.
+      Fix: first <code>SETNX key "IN_PROGRESS"</code>, and only the winner charges.</li>
+    <li><b>No dead-letter topic:</b> a broken message would be retried forever. Fix: <code>DefaultErrorHandler</code> + <code>DeadLetterPublishingRecoverer</code>.</li>
+    <li><b>Real system:</b> store payments in a DB with a unique key on <code>bookingId</code>, and pass an idempotency key to the real gateway (Stripe/Razorpay).</li>
+  </ul>
+</div>
+
+<h2>9. Interview one-liner</h2>
+<div class="card tip">
+  "Payment Service is an event-driven, idempotent Kafka consumer acting as one step of a choreographed saga. Kafka gives at-least-once delivery,
+  and Redis-based deduplication turns that into exactly-once <i>effect</i>, so a customer is never charged twice."
+</div>
+
+</body>
+</html>

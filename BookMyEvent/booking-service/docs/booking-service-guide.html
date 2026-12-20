@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>BookMyEvent - Booking Service (Beginner Guide)</title>
+<style>
+  body { font-family: Segoe UI, Arial, sans-serif; max-width: 1100px; margin: auto; padding: 20px; background: #f6f8fb; color: #222; line-height: 1.6; }
+  h1 { background: #ea580c; color: #fff; padding: 18px; border-radius: 10px; }
+  h2 { border-left: 6px solid #ea580c; padding-left: 10px; margin-top: 40px; }
+  .card { background: #fff; border-radius: 10px; padding: 16px 20px; box-shadow: 0 2px 6px rgba(0,0,0,.08); margin: 14px 0; }
+  .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 14px 0; }
+  .box { padding: 12px 14px; border-radius: 8px; border: 2px solid; background: #fff; min-width: 120px; text-align: center; font-weight: 600; }
+  .box small { display: block; font-weight: 400; color: #555; }
+  .client { border-color: #9333ea; background: #faf5ff; }
+  .ctrl { border-color: #2563eb; background: #eff6ff; }
+  .svc { border-color: #16a34a; background: #f0fdf4; }
+  .repo { border-color: #ea580c; background: #fff7ed; }
+  .db { border-color: #475569; background: #f1f5f9; }
+  .redis { border-color: #dc2626; background: #fef2f2; }
+  .kafka { border-color: #111827; background: #e5e7eb; }
+  .arrow { font-size: 22px; color: #64748b; }
+  table { border-collapse: collapse; width: 100%; background: #fff; }
+  th, td { border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #ffedd5; }
+  code { background: #eef2ff; padding: 1px 5px; border-radius: 4px; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; overflow-x: auto; }
+  .tip { background: #fefce8; border-left: 5px solid #eab308; padding: 10px 14px; border-radius: 6px; }
+  .nav a { margin-right: 12px; }
+  ol li { margin-bottom: 6px; }
+</style>
+</head>
+<body>
+
+<h1>?? Booking Service - "Turn held seats into a paid booking"</h1>
+<div class="nav">Other guides:
+  <a href="../../user-service/docs/user-service-guide.html">User Service</a>
+  <a href="../../event-service/docs/event-service-guide.html">Event Service</a>
+  <a href="../../payment-service/docs/payment-service-guide.html">Payment Service</a>
+</div>
+
+<h2>1. What is this service in simple words?</h2>
+<div class="card">
+  After you <b>hold</b> seats in Event Service, you click <b>"Pay"</b>. Booking Service:
+  <ol>
+    <li>Asks Event Service: "Are these seats really held by this user? What's the real price?"</li>
+    <li>Creates a <b>Booking</b> with status <code>PENDING_PAYMENT</code>.</li>
+    <li>Tells Payment Service (via Kafka) to charge the money.</li>
+    <li>When the payment result comes back, marks the booking <code>CONFIRMED</code> or <code>FAILED</code> and tells Event Service (via Kafka).</li>
+  </ol>
+  It is the <b>heart of the booking "Saga"</b>, a chain of steps across services.
+</div>
+
+<h2>2. Big picture: who talks to whom</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box client">User<small>JWT + Idempotency-Key</small></div><span class="arrow">? REST ?</span>
+    <div class="box repo">Booking Service<small>port 8083</small></div><span class="arrow">? REST (sync) ?</span>
+    <div class="box svc">Event Service<small>/holds/checkout</small></div>
+  </div>
+  <div class="flow">
+    <div class="box repo">Booking Service</div><span class="arrow">?</span>
+    <div class="box kafka">booking.created</div><span class="arrow">?</span>
+    <div class="box redis">Payment Service</div><span class="arrow">?</span>
+    <div class="box kafka">payment.result</div><span class="arrow">?</span>
+    <div class="box repo">Booking Service</div><span class="arrow">?</span>
+    <div class="box kafka">booking.finalized</div><span class="arrow">?</span>
+    <div class="box svc">Event Service</div>
+  </div>
+  <table>
+    <tr><th>Connection</th><th>Type</th><th>Why this type?</th></tr>
+    <tr><td>Booking ? Event (<code>POST /api/v1/shows/{id}/holds/checkout</code>)</td><td>REST, synchronous</td><td>We need the answer <b>right now</b> before creating the booking. The user's JWT is forwarded. Timeouts: 2s connect, 3s read.</td></tr>
+    <tr><td>Booking ? Payment (<code>booking.created</code>)</td><td>Kafka, asynchronous</td><td>Payment can be slow. The user shouldn't wait, and the message isn't lost if Payment is down.</td></tr>
+    <tr><td>Payment ? Booking (<code>payment.result</code>)</td><td>Kafka</td><td>Same reasons.</td></tr>
+    <tr><td>Booking ? Event (<code>booking.finalized</code>)</td><td>Kafka</td><td>Event Service updates the seats whenever it's available.</td></tr>
+  </table>
+  <p class="tip">? <b>Redis?</b> Not used here. Idempotency is handled by a <b>unique DB constraint</b>, and reliable messaging by the <b>outbox table</b>.
+  Both live in the DB, so they share one transaction with the booking itself, which Redis couldn't provide.</p>
+</div>
+
+<h2>3. What is inside? (folders &amp; classes)</h2>
+<table>
+  <tr><th>Folder / Class</th><th>What it does</th></tr>
+  <tr><td><code>controller/BookingController</code></td><td><code>POST /api/v1/bookings</code> (returns 202), <code>GET /bookings/{id}</code>, <code>GET /bookings</code> (my bookings)</td></tr>
+  <tr><td><code>service/BookingService</code></td><td>Main saga logic: create booking, apply payment result</td></tr>
+  <tr><td><code>client/EventServiceClient</code></td><td>REST client (<code>RestClient</code>) that calls event-service with timeouts. Errors become <code>DownstreamException</code> (409 / 503).</td></tr>
+  <tr><td><code>entity/Booking, BookingStatus</code></td><td>Booking table. Status: <code>PENDING_PAYMENT ? CONFIRMED / FAILED</code></td></tr>
+  <tr><td><code>outbox/OutboxEvent, OutboxRepository</code></td><td>"Messages to send" table</td></tr>
+  <tr><td><code>outbox/OutboxPublisher</code></td><td>Every 500 ms, sends unsent outbox rows to Kafka</td></tr>
+  <tr><td><code>kafka/Topics</code></td><td>Topic names, the contract between services</td></tr>
+  <tr><td><code>kafka/Events</code></td><td>Message shapes (Java records): BookingCreated, PaymentResult, BookingFinalized</td></tr>
+  <tr><td><code>kafka/PaymentResultListener</code></td><td>Consumes <code>payment.result</code></td></tr>
+  <tr><td><code>kafka/KafkaConfig</code></td><td>Kafka setup</td></tr>
+  <tr><td><code>security/*, config/SecurityConfig</code></td><td>JWT validation (same secret as user-service)</td></tr>
+  <tr><td><code>exception/*</code></td><td>404 booking not found, downstream errors</td></tr>
+</table>
+
+<h2>4. Code flow: Create booking (step by step)</h2>
+<div class="card">
+<pre>POST /api/v1/bookings
+Authorization: Bearer &lt;jwt&gt;
+Idempotency-Key: 7f3c-...   (UUID generated once per "Pay" click)
+{ "showId": 5, "seatNumbers": ["A1","A2"] }</pre>
+  <div class="flow">
+    <div class="box ctrl">BookingController</div><span class="arrow">?</span>
+    <div class="box repo">? same Idempotency-Key seen before?<small>yes ? return old booking</small></div><span class="arrow">?</span>
+    <div class="box svc">? EventServiceClient.checkout<small>verifies hold, gets REAL price</small></div><span class="arrow">?</span>
+    <div class="box db">? ONE DB transaction<small>Booking(PENDING) + Outbox(BookingCreated)</small></div><span class="arrow">?</span>
+    <div class="box client">202 Accepted</div>
+  </div>
+  <div class="flow">
+    <div class="box repo">OutboxPublisher<small>every 500ms</small></div><span class="arrow">?</span>
+    <div class="box kafka">booking.created</div>
+  </div>
+  <p><b>Why 202 and not 201?</b> The booking exists but isn't finished, because payment happens in the background. The client polls <code>GET /bookings/{id}</code> to see the final status.</p>
+  <p><b>Why ask event-service for the price?</b> <b>Never trust the price sent by the client.</b> Anyone could send "amount: 1".</p>
+</div>
+
+<h2>5. Code flow: Payment result comes back</h2>
+<div class="card">
+  <div class="flow">
+    <div class="box kafka">payment.result</div><span class="arrow">?</span>
+    <div class="box repo">PaymentResultListener</div><span class="arrow">?</span>
+    <div class="box svc">applyPaymentResult<small>still PENDING? else ignore (duplicate)</small></div><span class="arrow">?</span>
+    <div class="box db">CONFIRMED / FAILED + Outbox(BookingFinalized)</div><span class="arrow">?</span>
+    <div class="box kafka">booking.finalized</div><span class="arrow">?</span>
+    <div class="box svc">Event Service<small>BOOKED or released</small></div>
+  </div>
+</div>
+
+<h2>6. The full saga (all 4 services)</h2>
+<div class="card">
+<pre>
+ User         User-Svc        Event-Svc           Booking-Svc            Kafka              Payment-Svc
+  |--login------->|                |                     |                    |                    |
+  |<----JWT-------|                |                     |                    |                    |
+  |--hold A1,A2 (JWT)------------->| Redis lock + DB     |                    |                    |
+  |<-------------- HELD 5 min -----|                     |                    |                    |
+  |--POST /bookings (JWT, Idempotency-Key)-------------->|                    |                    |
+  |                                |<--REST checkout-----|                    |                    |
+  |                                |---price, hold 10m-->|                    |                    |
+  |<------------------------ 202 PENDING_PAYMENT --------|                    |                    |
+  |                                |                     |--booking.created-->|------------------->|
+  |                                |                     |                    |<--payment.result---|
+  |                                |                     |<-------------------|  (Redis dedup)     |
+  |                                |                     | CONFIRMED/FAILED   |                    |
+  |                                |<------------booking.finalized------------|                    |
+  |                                | BOOKED / released   |                    |                    |
+  |--GET /bookings/{id}--------------------------------->|  CONFIRMED         |                    |
+</pre>
+</div>
+
+<h2>7. ? Why Kafka? What exactly is it used for?</h2>
+<div class="card">
+  Kafka is a <b>message log</b>. Producers write messages to a <b>topic</b>, consumers read them, and messages are stored on disk, so they survive a crash.
+  <table>
+    <tr><th>Reason</th><th>Explanation</th></tr>
+    <tr><td>Async (no waiting)</td><td>The user gets an instant 202. Payment happens in the background.</td></tr>
+    <tr><td>No lost messages</td><td>If payment-service is down, <code>booking.created</code> waits in Kafka until it's back. A failed REST call would just be lost.</td></tr>
+    <tr><td>Loose coupling</td><td>Booking doesn't know the URL of payment-service and vice versa. Each side only knows the topic name.</td></tr>
+    <tr><td>Ordering</td><td>The message <b>key</b> decides the partition: <code>bookingId</code> for created/result, <code>showId</code> for finalized. Same key ? same partition ? processed in order.</td></tr>
+    <tr><td>Scaling</td><td>All booking-service instances share consumer group <code>booking-service</code>, so each message is handled by exactly one instance.</td></tr>
+  </table>
+  <b>Why Kafka over RabbitMQ or REST?</b> It is durable and replayable, it handles very high throughput (think ticket sales for a big concert), and it fits event-driven sagas well.
+</div>
+
+<h2>8. Key design patterns (interview gold ?)</h2>
+<table>
+  <tr><th>Pattern</th><th>Where</th><th>Problem solved</th></tr>
+  <tr><td><b>Saga (choreography)</b></td><td>BookingService + topics</td><td>No single transaction can cover 3 databases. Each step is a local transaction, and failures are undone by a <b>compensating action</b> (seats released).</td></tr>
+  <tr><td><b>Transactional Outbox</b></td><td><code>outbox/*</code></td><td><b>Dual-write problem</b>: "save to DB" and "send to Kafka" can't be atomic. If we crash between them, one happens without the other. So we save the message in an outbox table <b>in the same transaction</b> as the booking, and a poller sends it later.</td></tr>
+  <tr><td><b>Idempotent API</b></td><td><code>Idempotency-Key</code> header + unique constraint</td><td>Double click or network retry ? the same booking is returned, never two bookings or two charges.</td></tr>
+  <tr><td><b>Idempotent consumer</b></td><td><code>applyPaymentResult</code></td><td>Kafka can deliver a message twice. Processing only happens if the booking is still PENDING.</td></tr>
+  <tr><td><b>Timeouts on REST</b></td><td><code>EventServiceClient</code></td><td>A slow event-service can't freeze our threads (prevents cascading failure).</td></tr>
+  <tr><td><b>No REST call inside a DB transaction</b></td><td><code>create()</code> uses <code>TransactionTemplate</code> only around the save</td><td>Prevents holding a DB connection while waiting on the network.</td></tr>
+</table>
+
+<h2>9. Interview one-liner</h2>
+<div class="card tip">
+  "Booking Service orchestrates the booking saga through choreography. It synchronously verifies the hold and server-side price with event-service,
+  then atomically saves the booking and an outbox event. The outbox publisher pushes the event to Kafka with acks=all. Both the API (Idempotency-Key) and the
+  Kafka consumer are idempotent, so retries and duplicate messages never create duplicate bookings."
+</div>
+
+</body>
+</html>
